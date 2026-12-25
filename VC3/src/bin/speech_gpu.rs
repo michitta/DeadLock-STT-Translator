@@ -1,11 +1,14 @@
 #[path = "speech_gpu/lexicon.rs"]
 mod lexicon;
+#[path = "../speech_protocol.rs"]
+mod speech_protocol;
 #[path = "speech_gpu/whisper.rs"]
 mod whisper;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use lexicon::{Lexicon, correct_hero, normalize};
+use speech_protocol::{READY, TEXT_PREFIX, TRANSCRIBE_PREFIX};
 use std::ffi::{CStr, CString, OsString};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -30,9 +33,14 @@ fn samples(pcm: &[u8]) -> Vec<f32> {
 fn localized(
     lexicon: &Lexicon<'_>,
     sample_count: usize,
+    translate: bool,
     mut infer: impl FnMut(bool, &CStr) -> Result<String>,
 ) -> Result<String> {
-    let russian = normalize(&infer(false, RUSSIAN_PROMPT)?);
+    let transcript = infer(false, RUSSIAN_PROMPT)?;
+    if !translate {
+        return Ok(transcript);
+    }
+    let russian = normalize(&transcript);
     if let Some(callout) = lexicon.callout(&russian) {
         return Ok(callout);
     }
@@ -49,16 +57,16 @@ fn localized(
 fn serve(
     mut input: impl BufRead,
     mut output: impl Write,
-    mut process: impl FnMut(&[f32]) -> Result<String>,
+    mut process: impl FnMut(&[f32], bool) -> Result<String>,
 ) -> Result<()> {
-    output.write_all(b"READY\r\n")?;
+    write!(output, "{READY}\r\n")?;
     output.flush()?;
     let mut line = Vec::new();
     loop {
         line.clear();
         if input
             .by_ref()
-            .take((MAX_LINE + 2) as u64)
+            .take((MAX_LINE + TRANSCRIBE_PREFIX.len() + 2) as u64)
             .read_until(b'\n', &mut line)?
             == 0
         {
@@ -73,12 +81,16 @@ fn serve(
         if line == b"QUIT" {
             break;
         }
+        let translate = !line.starts_with(TRANSCRIBE_PREFIX.as_bytes());
+        if !translate {
+            line.drain(..TRANSCRIBE_PREFIX.len());
+        }
         ensure!(line.len() <= MAX_LINE, "length");
         line.retain(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
         let pcm = STANDARD.decode(&line)?;
         ensure!(!pcm.is_empty() && pcm.len().is_multiple_of(2), "PCM length");
-        let text = process(&samples(&pcm))?;
-        write!(output, "TEXT|{text}\r\n")?;
+        let text = process(&samples(&pcm), translate)?;
+        write!(output, "{TEXT_PREFIX}{text}\r\n")?;
         output.flush()?;
     }
     Ok(())
@@ -128,10 +140,10 @@ fn run() -> Result<()> {
     }
     let beam = args.get(1).is_some_and(|arg| arg == "--beam");
     let mut recognizer = runtime.recognizer(model_name(&args)?, beam)?;
-    recognizer.infer(&[0.0; MIN_SAMPLES], true, GLOSSARY)?;
-    serve(io::stdin().lock(), output, |audio| {
+    recognizer.infer(&[0.0; MIN_SAMPLES], false, RUSSIAN_PROMPT)?;
+    serve(io::stdin().lock(), output, |audio, translate| {
         if vad.has_voice(audio)? {
-            localized(&lexicon, audio.len(), |translate, prompt| {
+            localized(&lexicon, audio.len(), translate, |translate, prompt| {
                 recognizer.infer(audio, translate, prompt)
             })
         } else {
@@ -167,7 +179,7 @@ mod tests {
     #[test]
     fn skips_second_pass_for_callouts_and_scopes_hints_to_one_request() {
         let lexicon = Lexicon::parse("H\tдрем\tRem");
-        let callout = localized(&lexicon, MIN_SAMPLES, |translate, prompt| {
+        let callout = localized(&lexicon, MIN_SAMPLES, true, |translate, prompt| {
             assert!(!translate);
             assert_eq!(prompt, RUSSIAN_PROMPT);
             Ok("Дрём справа!".into())
@@ -178,7 +190,7 @@ mod tests {
             ("Дрём идёт", c"Deadlock, lane, mid, push, ult, souls, Rem."),
             ("Кто идёт?", GLOSSARY),
         ] {
-            let result = localized(&lexicon, MIN_SAMPLES, |translate, prompt| {
+            let result = localized(&lexicon, MIN_SAMPLES, true, |translate, prompt| {
                 if translate {
                     assert_eq!(prompt, expected);
                     Ok("English".into())
@@ -190,6 +202,23 @@ mod tests {
             .unwrap();
             assert_eq!(result, "English");
         }
+    }
+
+    #[test]
+    fn transcription_preserves_russian_even_for_known_callouts() -> Result<()> {
+        let lexicon = Lexicon::parse("H\tдрем\tRem");
+        for original in ["Дрём справа!", "Кто ещё идёт на мид?"] {
+            let mut passes = 0;
+            let result = localized(&lexicon, MIN_SAMPLES, false, |translate, prompt| {
+                passes += 1;
+                assert!(!translate);
+                assert_eq!(prompt, RUSSIAN_PROMPT);
+                Ok(original.to_owned())
+            })?;
+            assert_eq!(passes, 1);
+            assert_eq!(result, original);
+        }
+        Ok(())
     }
 
     #[test]
@@ -205,24 +234,38 @@ mod tests {
 
     #[test]
     fn one_response_per_request_until_quit() {
-        let input = b"A AA=\r\nAEA=\nQUIT\r\nbad\n";
+        let input = b"A AA=\r\nRU|AEA=\r\nAEA=\nQUIT\r\nbad\n";
         let mut output = Vec::new();
-        serve(&input[..], &mut output, |audio| {
-            Ok(if audio[0] == 0.5 {
+        serve(&input[..], &mut output, |audio, translate| {
+            Ok(if audio[0] != 0.5 {
+                String::new()
+            } else if translate {
                 "Focus Rem!".into()
             } else {
-                String::new()
+                "Фокус Дрёма!".into()
             })
         })
         .unwrap();
-        assert_eq!(output, b"READY\r\nTEXT|\r\nTEXT|Focus Rem!\r\n");
+        assert_eq!(
+            output,
+            "READY\r\nTEXT|\r\nTEXT|Фокус Дрёма!\r\nTEXT|Focus Rem!\r\n".as_bytes()
+        );
     }
 
     #[test]
     fn rejects_bad_frames_before_inference() {
-        for input in ["\n", "YQ==\n", "invalid!\n", &"A".repeat(MAX_LINE + 1)] {
+        for input in [
+            "\n",
+            "YQ==\n",
+            "invalid!\n",
+            "RU|\n",
+            "FR|AEA=\n",
+            &"A".repeat(MAX_LINE + 1),
+        ] {
             let mut output = Vec::new();
-            let result = serve(input.as_bytes(), &mut output, |_| panic!("invalid frame"));
+            let result = serve(input.as_bytes(), &mut output, |_, _| {
+                panic!("invalid frame")
+            });
             assert!(result.is_err());
             assert_eq!(output, b"READY\r\n");
         }
@@ -232,7 +275,8 @@ mod tests {
     fn accepts_maximum_frame_and_eof() {
         let input = format!("{}\r\n", "A".repeat(MAX_LINE));
         let mut output = Vec::new();
-        serve(input.as_bytes(), &mut output, |audio| {
+        serve(input.as_bytes(), &mut output, |audio, translate| {
+            assert!(translate);
             assert_eq!(audio.len(), 675_000);
             Ok(String::new())
         })

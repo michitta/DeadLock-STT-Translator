@@ -7,6 +7,7 @@ mod microphone;
 mod segment;
 mod server;
 mod settings;
+mod speech_protocol;
 mod theme;
 mod tls;
 mod ui;

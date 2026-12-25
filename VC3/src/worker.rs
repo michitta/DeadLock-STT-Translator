@@ -1,6 +1,7 @@
 use crate::{
     segment::{Destination, Phrase},
     settings::Model,
+    speech_protocol::{READY, TEXT_PREFIX, TRANSCRIBE_PREFIX},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -27,11 +28,11 @@ use windows_sys::Win32::System::{
 };
 
 const WARMUP: Duration = Duration::from_secs(75);
-const TRANSLATION: Duration = Duration::from_secs(5);
+const INFERENCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum Event {
     Ready,
-    Translation {
+    Text {
         destination: Destination,
         ended: u64,
         text: String,
@@ -41,7 +42,7 @@ pub enum Event {
 pub struct Worker {
     _job: OwnedHandle,
     child: Child,
-    requests: SyncSender<Phrase>,
+    requests: SyncSender<(Phrase, bool)>,
     results: Receiver<Result<Event>>,
     deadline: Option<Instant>,
     ready: bool,
@@ -73,28 +74,28 @@ fn bind_lifetime(child: &Child) -> io::Result<OwnedHandle> {
 fn exchange(
     mut input: ChildStdin,
     output: ChildStdout,
-    requests: Receiver<Phrase>,
+    requests: Receiver<(Phrase, bool)>,
     results: &SyncSender<Result<Event>>,
 ) -> Result<()> {
     let mut replies = BufReader::new(output).lines();
-    let mut read = || -> Result<String> {
-        Ok(replies.next().context("Движок перевода остановлен.")??)
-    };
-    ensure!(read()? == "READY", "Не удалось загрузить модель.");
+    let mut read =
+        || -> Result<String> { Ok(replies.next().context("Whisper остановлен.")??) };
+    ensure!(read()? == READY, "Не удалось загрузить модель.");
     results.send(Ok(Event::Ready))?;
-    for phrase in requests {
+    for (phrase, translate) in requests {
         let bytes: Vec<_> = phrase
             .samples
             .into_iter()
             .flat_map(i16::to_le_bytes)
             .collect();
-        writeln!(input, "{}", STANDARD.encode(bytes))?;
+        let prefix = if translate { "" } else { TRANSCRIBE_PREFIX };
+        writeln!(input, "{prefix}{}", STANDARD.encode(bytes))?;
         input.flush()?;
         let reply = read()?;
         let text = reply
-            .strip_prefix("TEXT|")
+            .strip_prefix(TEXT_PREFIX)
             .context("Неверный ответ движка.")?;
-        results.send(Ok(Event::Translation {
+        results.send(Ok(Event::Text {
             destination: phrase.destination,
             ended: phrase.ended,
             text: text.trim().to_owned(),
@@ -158,12 +159,12 @@ impl Worker {
         self.deadline.is_none()
     }
 
-    pub fn submit(&mut self, phrase: Phrase) -> Result<()> {
+    pub fn submit(&mut self, phrase: Phrase, translate: bool) -> Result<()> {
         ensure!(self.idle(), "Движок занят.");
         self.requests
-            .try_send(phrase)
-            .map_err(|_| anyhow::anyhow!("Потеряна связь с движком перевода."))?;
-        self.deadline = Some(Instant::now() + TRANSLATION);
+            .try_send((phrase, translate))
+            .map_err(|_| anyhow::anyhow!("Потеряна связь с Whisper."))?;
+        self.deadline = Some(Instant::now() + INFERENCE_TIMEOUT);
         Ok(())
     }
 
@@ -180,7 +181,7 @@ impl Worker {
                 Ok(Some(event))
             }
             Err(TryRecvError::Disconnected) => {
-                bail!("Движок перевода остановлен. Проверьте драйвер Vulkan и файлы модели.")
+                bail!("Whisper остановлен. Проверьте драйвер Vulkan и файлы модели.")
             }
             Err(TryRecvError::Empty) if self.deadline.is_some_and(|end| Instant::now() >= end) => {
                 bail!("Whisper не ответил вовремя. Попробуйте лёгкую модель.")

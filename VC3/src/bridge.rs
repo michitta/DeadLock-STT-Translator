@@ -143,7 +143,7 @@ impl<'request> Request<'request> {
             || matches!(self.input, "missing" | "disabled")
             || (matches!(self.target, "unknown" | "unavailable") && self.input == "closed")
         {
-            return "Чат недоступен. Только перевод";
+            return "Чат недоступен. Без отправки";
         }
         match self.input {
             "draft" => "В чате есть черновик",
@@ -308,9 +308,9 @@ impl Bridge {
         let status = if self.paused {
             "Микрофон выключен"
         } else if !self.connected() {
-            "Только перевод. Жду игру"
+            "Жду игру. Без отправки"
         } else if !foreground {
-            "Игра в фоне. Только перевод"
+            "Игра в фоне. Без отправки"
         } else if self.ready {
             "Слушаю"
         } else {
@@ -320,8 +320,9 @@ impl Bridge {
     }
 
     pub fn offer(&mut self, stamp: Option<u64>, text: &str, ended: u64, foreground: bool) -> bool {
-        static SAFE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9][A-Za-z0-9 .,!?'-]{0,79}\z").unwrap());
+        static SAFE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\A[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9 .,!?'-]{0,79}\z").unwrap()
+        });
         let now = self.now();
         if stamp.is_none()
             || stamp != self.capture_at(self.version, foreground, now)
@@ -330,14 +331,19 @@ impl Bridge {
         {
             return false;
         }
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !SAFE.is_match(&text) || !text.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+        let text = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(['—', '–'], "-")
+            .replace('…', "...");
+        if !SAFE.is_match(&text) || !text.chars().any(char::is_alphabetic) {
             return false;
         }
         let key: String = text
             .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|symbol| symbol.to_ascii_lowercase())
+            .filter(|symbol| symbol.is_alphanumeric())
+            .flat_map(char::to_lowercase)
             .collect();
         self.seen.retain(|_, time| now.saturating_sub(*time) < 8000);
         if self.seen.contains_key(&key) {

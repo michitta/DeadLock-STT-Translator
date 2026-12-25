@@ -127,8 +127,11 @@ function world(classes = live, route = null) {
                     view.commands.push(arg);
                     return view.onCommand(arg);
                 }
-                if (event === "CitadelChatInputSubmitted" || event === "CitadelChatTextSubmitted") view.sent.push(arg.text);
-                else view.unexpectedEvents.push(event === "CitadelConCommand" ? arg : event);
+                if (event === "CitadelChatInputSubmitted" || event === "CitadelChatTextSubmitted") {
+                    view.sent.push(arg.text);
+                    return view.onSubmit(arg);
+                }
+                view.unexpectedEvents.push(event === "CitadelConCommand" ? arg : event);
             }
         }
     };
@@ -150,6 +153,7 @@ function world(classes = live, route = null) {
             if (channel) chat.classes.add(targets[channel]);
         },
         onCommand() { return true; },
+        onSubmit() {},
         onChatRequest() { return false; },
         onBlurRequest() { view.blur(); return true; },
         focus() {
@@ -238,6 +242,35 @@ test("known channels need no focus or initialization", () => {
         view.step(18);
         assert.equal(view.last().requested, route);
         expectNoDelivery(view);
+    }
+});
+
+test("Russian messages reach native chat in the lobby, game and sandbox", () => {
+    for (const [flags, route] of [
+        [lobby, "party"], [live, "team"], [live, "party"], [live, "all"], [[practice[2]], "team"]
+    ]) {
+        const view = world(flags, route);
+        view.target(route);
+        view.step(24);
+        view.speak("Ёж, ещё двое слева!");
+        view.step(16);
+        assert.deepEqual(view.sent, ["Ёж, ещё двое слева!"]);
+        assert.deepEqual(view.commands, []);
+    }
+});
+
+test("Russian text also works through direct TEAM and ALL commands", () => {
+    for (const [flags, route, command] of [
+        [live, "team", "say_team"], [live, "all", "say"], [[practice[2]], "team", "cmd say_team"]
+    ]) {
+        const view = world(flags, route);
+        view.step(25);
+        view.speak("Дрём справа!");
+        view.step(32);
+        view.speak("я".repeat(80));
+        view.step(16);
+        assert.deepEqual(view.commands, [`${command} "Дрём справа!"`, `${command} "${"я".repeat(80)}"`]);
+        assert.deepEqual(view.sent, []);
     }
 });
 
@@ -1231,7 +1264,10 @@ test("no text command for conflicting targets, unavailable dispatch, or unexpect
 
         const view = world(live, route);
         view.step(20);
-        for (const text of ["hello; say test", 'hello"', "hello\nquit", "hello\\", "hello\r", "a".repeat(81), "123"]) {
+        for (const text of [
+            "hello; say test", 'hello"', "hello\nquit", "hello\\", "hello\r", "a".repeat(81), "123",
+            "Привет;quit", 'Привет"', "Привет|send", "Привет💬", "я".repeat(81)
+        ]) {
             view.speak(text);
             view.step(30);
         }
@@ -1272,6 +1308,222 @@ test("death camera retains only an established participant in the same match", (
         assert.equal(view.last().session, "0");
         expectNoDelivery(view);
     }
+});
+
+test("an unconsumed or rejected ALL submit switches only subsequent speech to say", () => {
+    for (const result of [true, false, undefined]) {
+        const view = world(live, "all");
+        view.target("all");
+        view.onSubmit = input => {
+            if (result === false) input.text = "";
+            return result;
+        };
+        view.step(24);
+        view.speak("First");
+        view.step(40);
+        assert.deepEqual(view.sent, ["First"]);
+        assert.deepEqual(view.commands, []);
+        assert.equal(view.children.ChatInput.text, "");
+        view.speak("Ещё один");
+        view.step(40);
+        assert.deepEqual(view.commands, ['say "Ещё один"']);
+        assert.deepEqual(view.sent, ["First"]);
+        assert.equal(view.chatRequests, 0);
+        assert.deepEqual(view.blurRequests, []);
+        assert.deepEqual(view.badges, ["VOICE  /  ALL"]);
+        assert.equal(view.diagnostics.at(-1), "[DeadlockVoice] dispatch online.all.command");
+        assert.ok(view.diagnostics.every(line => !/First|Ещё один/.test(line)));
+        view.revision = "b".repeat(32);
+        view.step(32);
+        view.speak("New selection");
+        view.step(32);
+        assert.deepEqual(view.sent, ["First", "New selection"]);
+        assert.deepEqual(view.commands, ['say "Ещё один"']);
+    }
+});
+
+test("ALL uses chat row changes rather than input clearing when the message panel is available", () => {
+    for (const panel of ["ChatMessages", "ChatLinesPanel"]) {
+        const view = world(live, "all");
+        view.target("all");
+        let lastRow = null;
+        view.children[panel] = {
+            GetChildCount() { return lastRow ? 1 : 0; },
+            GetChild(index) { assert.equal(index, 0); return lastRow; }
+        };
+        view.onSubmit = input => {
+            if (input.text === "Lost") input.text = "";
+            else lastRow = { get text() { throw new Error("Chat content is private"); } };
+            return true;
+        };
+        view.step(24);
+        for (const phrase of ["First", "Second", "Lost", "Next"]) {
+            view.speak(phrase);
+            view.step(40);
+        }
+        assert.deepEqual(view.sent, ["First", "Second", "Lost"]);
+        assert.deepEqual(view.commands, ['say "Next"']);
+        assert.equal(view.chatRequests, 0);
+        assert.deepEqual(view.badges, ["VOICE  /  ALL"]);
+    }
+});
+
+test("a silent say command cannot pin ALL to an inactive transport", () => {
+    const view = world([...live, "LocalPlayerDead"], "all");
+    view.target("all");
+    const rows = [];
+    view.children.ChatMessages = { GetChildCount: () => rows.length, GetChild: index => rows[index] };
+    view.onSubmit = () => { rows.push({}); };
+    view.step(24);
+    for (const phrase of ["First", "Second", "Third"]) {
+        view.speak(phrase);
+        view.step(40);
+    }
+    assert.deepEqual(view.commands, ['say "First"']);
+    assert.deepEqual(view.sent, ["Second", "Third"]);
+    assert.deepEqual(view.badges, ["VOICE  /  ALL"]);
+});
+
+test("ALL recovers when the visible recipient survives but the field stops accepting writes", () => {
+    const view = world(live, "all");
+    view.target("all");
+    view.onSubmit = input => { input.text = ""; };
+    view.step(24);
+    for (const phrase of ["First", "Second"]) {
+        view.speak(phrase);
+        view.step(40);
+    }
+    assert.deepEqual(view.sent, ["First", "Second"]);
+    Object.defineProperty(view.children.ChatInput, "text", { get() { return ""; }, set() {} });
+    view.speak("Stale");
+    view.step(40);
+    assert.deepEqual(view.commands, []);
+    view.speak("Fresh");
+    view.step(40);
+    assert.deepEqual(view.commands, ['say "Fresh"']);
+    assert.deepEqual(view.sent, ["First", "Second"]);
+    assert.equal(view.chatRequests, 0);
+});
+
+test("a live ALL recovery never follows the player into training or local tools", () => {
+    for (const flags of [[practice[2]], []]) {
+        const view = world(live, "all");
+        view.target("all");
+        view.step(24);
+        view.speak("Match");
+        view.step(40);
+        view.hud.classes = new Set(flags);
+        removeGameplayHud(view);
+        view.step(24);
+        for (const phrase of ["Training", "Again"]) {
+            view.speak(phrase);
+            view.step(40);
+        }
+        assert.deepEqual(view.sent, ["Match", "Training", "Again"]);
+        assert.deepEqual(view.commands, []);
+    }
+});
+
+test("live ALL survives death, respawn and rebuilt input without writing to a stale field", () => {
+    const view = world(live, "all");
+    view.target("all");
+    view.step(24);
+    const writes = [];
+    for (const [change, phrase] of [
+        [() => view.hud.classes.add("LocalPlayerDead"), "Still here"],
+        [() => view.hud.classes.delete("LocalPlayerDead"), "Вернулся"],
+        [() => view.rebuild(), "Good game"]
+    ]) {
+        change();
+        Object.defineProperty(view.children.ChatInput, "text", {
+            configurable: true,
+            get() { return ""; },
+            set(value) { writes.push(value); }
+        });
+        view.step(32);
+        assert.equal(view.last().requested, "all");
+        view.speak(phrase);
+        view.step(32);
+    }
+    assert.deepEqual(view.commands, ['say "Still here"', 'say "Вернулся"', 'say "Good game"']);
+    assert.deepEqual(view.sent, []);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(view.badges, ["VOICE  /  ALL"]);
+    assert.equal(view.chatRequests, 0);
+    assert.deepEqual(view.blurRequests, []);
+    assert.ok(view.diagnostics.every(line => !/Good game|Still here|Вернулся/.test(line)));
+});
+
+test("an obsolete expansion on a hidden empty ALL input does not block the death camera", () => {
+    const view = world(live, "all");
+    view.target("all");
+    view.step(24);
+    view.hud.classes.add("LocalPlayerDead");
+    view.hud.classes.add("deathReplayActive");
+    view.chat.classes.add("ChatExpanded");
+    view.children.ChatInput.visible = false;
+    view.step(36);
+    assert.equal(view.last().requested, "all");
+    view.speak("Good game");
+    view.step(50);
+    assert.deepEqual(view.commands, ['say "Good game"']);
+    assert.deepEqual(view.sent, []);
+    assert.deepEqual(view.blurRequests, []);
+    assert.equal(view.chatRequests, 0);
+    assert.deepEqual(view.badges, ["VOICE  /  ALL"]);
+});
+
+test("ALL cancels a commit when an expanded input is visible, focused, unsafe or unconfirmed", () => {
+    for (const change of [
+        view => { view.children.ChatInput.visible = true; },
+        view => { delete view.children.ChatInput.visible; },
+        view => view.focus(),
+        view => { delete view.children.ChatInput.BHasKeyFocus; },
+        view => { view.children.ChatInput.text = "draft"; },
+        view => { view.children.ChatInput.enabled = false; },
+        view => view.target(null),
+        view => view.target("party"),
+        view => { view.chat.chat_target = targets.team; },
+        view => view.hud.classes.add("InEscapeMenu")
+    ]) {
+        const view = world([...live, "LocalPlayerDead"], "all");
+        view.target("all");
+        view.step(24);
+        waitForCommit(view);
+        view.chat.classes.add("ChatExpanded");
+        view.children.ChatInput.visible = false;
+        change(view);
+        const draft = view.children.ChatInput.text;
+        view.step(48);
+        assert.equal(view.last().requested, "blocked");
+        assert.equal(view.children.ChatInput.text, draft);
+        assert.deepEqual(view.blurRequests, []);
+        assert.equal(view.chatRequests, 0);
+        expectNoDelivery(view);
+    }
+});
+
+test("a rejected live ALL command uses confirmed native chat only for subsequent speech", () => {
+    const view = world([...live, "LocalPlayerDead"], "all");
+    view.target("all");
+    view.onCommand = () => false;
+    view.step(24);
+    view.speak("Rejected");
+    view.step(45);
+    assert.deepEqual(view.commands, ['say "Rejected"']);
+    assert.deepEqual(view.sent, []);
+    view.speak("Next");
+    view.step(40);
+    assert.deepEqual(view.sent, ["Next"]);
+    assert.deepEqual(view.commands, ['say "Rejected"']);
+    assert.equal(view.chatRequests, 0);
+    view.route = "team";
+    view.target("team");
+    view.step(32);
+    view.speak("Private");
+    view.step(32);
+    assert.deepEqual(view.sent, ["Next", "Private"]);
+    assert.deepEqual(view.commands, ['say "Rejected"']);
 });
 
 test("invalid commits never send and do not break subsequent delivery", () => {

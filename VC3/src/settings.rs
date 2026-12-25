@@ -30,6 +30,7 @@ impl Model {
 pub struct Settings {
     pub microphone: Option<Input>,
     pub model: Model,
+    pub translate_to_english: bool,
     pub threshold: i32,
     pub binds: [String; 4],
 }
@@ -39,6 +40,7 @@ impl Default for Settings {
         Self {
             microphone: None,
             model: Model::Small,
+            translate_to_english: true,
             threshold: 350,
             binds: ["F6", "F8", "F9", "F7"].map(str::to_owned),
         }
@@ -110,6 +112,7 @@ mod tests {
         assert_eq!(settings.binds, ["F3", "F8", "F9", "F7"]);
         fs::write(path.join(SETTINGS_FILE), r#"{"threshold":350}"#)?;
         assert_eq!(Settings::load(path)?.microphone, None);
+        assert!(Settings::load(path)?.translate_to_english);
         settings.save(path)?;
         settings.binds[0] = "Ctrl+G".into();
         settings.model = Model::Large;
@@ -129,6 +132,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         for contents in [
             r#"{"model":"invalid"}"#,
+            r#"{"translate_to_english":"false"}"#,
             r#"{"threshold":75}"#,
             r#"{"binds":["F6","F8","f6","F7"]}"#,
         ] {

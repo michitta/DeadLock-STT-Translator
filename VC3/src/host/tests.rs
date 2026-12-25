@@ -34,6 +34,30 @@ fn capture(bridge: &Bridge) -> Destination {
 }
 
 #[test]
+fn translation_toggle_persists_and_discards_previous_results() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut controller = Controller::new(root.path().to_owned());
+    assert!(controller.view.settings.translate_to_english);
+    let previous = capture(&controller.bridge.lock().unwrap());
+    controller.apply(Command::Translate(false))?;
+    let mut bridge = controller.bridge.lock().unwrap();
+    controller
+        .view
+        .record(&mut bridge, previous, now_ms(), "Retreat!".into(), false);
+    assert!(controller.view.history.is_empty());
+    let current = capture(&bridge);
+    controller
+        .view
+        .record(&mut bridge, current, now_ms(), "Отходим!".into(), false);
+    assert_eq!(controller.view.history[0].text, "Отходим!");
+    let mut reopened = Controller::new(root.path().to_owned());
+    assert!(!reopened.view.settings.translate_to_english);
+    reopened.apply(Command::Translate(true))?;
+    assert!(Settings::load(root.path())?.translate_to_english);
+    Ok(())
+}
+
+#[test]
 fn changing_channel_cancels_audio_and_history_stays_bounded() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut controller = Controller::new(root.path().to_owned());
@@ -87,7 +111,7 @@ fn wait(worker: &mut Worker) -> Result<Event> {
 }
 
 #[test]
-#[ignore = "requires packaged GPU files, a Vulkan device and private 16 kHz PCM fixtures"]
+#[ignore = "requires packaged GPU files, a Vulkan device and Russian 16 kHz PCM fixtures"]
 fn local_translation_on_both_models() -> Result<()> {
     let gpu = PathBuf::from(env::var_os("VOICE_GPU").context("Set VOICE_GPU")?);
     let clips = fs::read_dir(env::var_os("VOICE_FIXTURES").context("Set VOICE_FIXTURES")?)?
@@ -113,7 +137,9 @@ fn local_translation_on_both_models() -> Result<()> {
         let mut worker = Worker::start(&gpu, model)?;
         assert!(matches!(wait(&mut worker)?, Event::Ready));
         let count = clips.len().max(reports.len());
-        for index in 0..count {
+        for request in 0..count * 2 {
+            let index = request / 2;
+            let translate = request.is_multiple_of(2);
             let (session, report) = reports[index % reports.len()];
             bridge.request(session, report, "blocked");
             let phrase = clip(&clips[index % clips.len()], &bridge)?;
@@ -121,24 +147,30 @@ fn local_translation_on_both_models() -> Result<()> {
             bridge.request("2", "practice.allies.closed.ok", "blocked");
             bridge.request("2", "practice.allies.closed.ok", "team");
             assert!(capture(&bridge).stamp.is_some());
-            worker.submit(phrase)?;
-            let Event::Translation {
+            worker.submit(phrase, translate)?;
+            let Event::Text {
                 destination,
                 ended,
                 text,
             } = wait(&mut worker)?
             else {
-                anyhow::bail!("Missing translation")
+                anyhow::bail!("Missing Whisper result")
             };
             ensure!(
                 !text.is_empty(),
-                "{model:?}, clip {index}: empty translation"
+                "{model:?}, clip {index}, translate={translate}: empty result"
             );
+            if !translate {
+                ensure!(
+                    text.contains(|symbol| matches!(symbol, 'А'..='я' | 'Ё' | 'ё')),
+                    "{model:?}, clip {index}: expected Russian text"
+                );
+            }
             view.history.clear();
             view.record(&mut bridge, destination, ended, text, true);
             assert_eq!(view.history[0].channel, "Локально");
         }
-        println!("{model:?}: {count} local translations");
+        println!("{model:?}: {count} translations and {count} transcriptions");
     }
     Ok(())
 }

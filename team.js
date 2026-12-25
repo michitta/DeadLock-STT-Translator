@@ -30,7 +30,8 @@ var DLTOpenSettings = function () {};
     var OFF_BADGE = "VOICE  /  OFF";
     var CHANNEL_COLORS = { team: "#82eee2", all: "#ffab5c", party: "#d2afff" };
     var TOKEN_PATTERN = /^[a-f0-9]{32}$/;
-    var MESSAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 .,!?'-]{0,79}$/;
+    var MESSAGE_PATTERN = /^[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9 .,!?'-]{0,79}$/;
+    var LETTER_PATTERN = /[A-Za-zА-Яа-яЁё]/;
     var TARGETS = {
         team: "ChatTarget_GameAllies",
         all: "ChatTarget_GameAll",
@@ -77,6 +78,7 @@ var DLTOpenSettings = function () {};
     var usedTickets = Object.create(null);
     var lastSend = 0;
     var commandFailedAt = 0;
+    var allTransport = null;
     var lastAck = 0;
     var connection = "start";
     var lastDiagnostic = "";
@@ -356,14 +358,17 @@ var DLTOpenSettings = function () {};
 
     function updateSession(view, now) {
         if (!view.scope) {
+            allTransport = null;
             if (session !== "0") resetConnection();
             session = "0";
             wasParticipant = false;
         } else if (!sameRoom(previousView, view)) {
+            allTransport = null;
             resetConnection();
             session = String(now) + String(10000 + (++sessionNumber % 10000));
             wasParticipant = false;
         } else if ((view.available || previousView.available) && !sameView(previousView, view)) {
+            if (liveAll(previousView) && liveAll(view)) preferAllTransport("command");
             resetConnection();
         }
         if (view.scope === "game" && view.available && view.phase !== "pregame") wasParticipant = true;
@@ -399,12 +404,49 @@ var DLTOpenSettings = function () {};
         evidence.target = panel;
     }
 
-    function inputStatus(input, evidence) {
+    function liveAll(view) {
+        return desired === "all" && view.available && view.scope === "game" && view.phase !== "pregame";
+    }
+
+    function chatTail() {
+        var panel = find(context, "ChatMessages") || find(context, "ChatLinesPanel");
+        if (!valid(panel)) return null;
+        return optionalApi(function () {
+            var count = panel.GetChildCount();
+            var last = count ? panel.GetChild(count - 1) : null;
+            if (count && !valid(last)) return null;
+            return { panel: panel, count: count, last: last };
+        });
+    }
+
+    function preferAllTransport(kind, before) {
+        allTransport = { session: session, revision: revision, kind: kind, before: before };
+    }
+
+    function directAll(view, expanded, current) {
+        if (!liveAll(view)) return false;
+        if (expanded) return true;
+        if (allTransport && allTransport.session === session && allTransport.revision === revision) {
+            var wasCommand = allTransport.kind === "command";
+            var before = allTransport.before;
+            if (!before) return wasCommand;
+            if (current && before.panel !== current.panel) return true;
+            if (current && before.count === current.count && before.last === current.last) return !wasCommand;
+            return wasCommand;
+        }
+        return view.phase === "dead";
+    }
+
+    function inputStatus(view, evidence) {
+        var input = view.input;
         if (!evidence.attached) return "detached";
         if (evidence.disabled) return "disabled";
-        if (evidence.open) return "open";
         if (typeof input.BHasKeyFocus !== "function") return "nofocus";
         if (input.BHasKeyFocus()) return "focused";
+        if (evidence.open) {
+            var confirmedAll = evidence.css === "all" || evidence.nativeMode === "all";
+            if (chatInit || input.visible !== false || !confirmedAll || !liveAll(view)) return "open";
+        }
         return "closed";
     }
 
@@ -463,10 +505,11 @@ var DLTOpenSettings = function () {};
             inspectTarget(panel, isChat, evidence);
         }
         if (evidence.label && evidence.nativeMode && evidence.label !== evidence.nativeMode) evidence.conflict = true;
-        var status = inputStatus(input, evidence);
+        var status = inputStatus(view, evidence);
         if (status === "closed" && input.text !== expectedText) status = "draft";
         var chat = {
             status: status,
+            expanded: evidence.open,
             channel: confirmedChannel(input, evidence, status),
             observed: evidence.css || evidence.nativeMode || evidence.label,
             target: evidence.target,
@@ -666,7 +709,8 @@ var DLTOpenSettings = function () {};
     }
 
     function sameRecipient(chat) {
-        return readyChat && chat.ready && chat.channel === readyChat.channel && chat.observed === readyChat.observed;
+        return readyChat && chat.ready && chat.channel === readyChat.channel &&
+            chat.observed === readyChat.observed && chat.expanded === readyChat.expanded;
     }
 
     function stillReady(request, expectedText, deadline) {
@@ -681,15 +725,21 @@ var DLTOpenSettings = function () {};
             return $.DispatchEvent(event, argument) !== false;
         });
         if (!accepted) diagnose("dispatch failed " + request.view.phase + "." + request.channel);
+        else if (request.route === "all") {
+            var transport = event === "CitadelConCommand" ? "command" : "native";
+            diagnose("dispatch " + request.view.phase + ".all." + transport);
+        }
         return accepted;
     }
 
-    function sendCommand(request, text, now) {
+    function sendCommand(request, text, now, before) {
         var view = request.view;
-        var command = request.channel === "teamcmd" ? "say_team" : "say";
+        var command = request.route === "team" ? "say_team" : "say";
         var preserveParty = keepPartyTarget(view, readyChat);
         if (view.phase === "practice" || preserveParty) command = "cmd " + command;
-        if (dispatch(request, "CitadelConCommand", command + ' "' + text + '"')) {
+        var accepted = dispatch(request, "CitadelConCommand", command + ' "' + text + '"');
+        if (liveAll(view)) preferAllTransport(accepted ? "command" : "native", accepted ? before : null);
+        if (accepted) {
             commandFailedAt = 0;
             return;
         }
@@ -708,22 +758,30 @@ var DLTOpenSettings = function () {};
         } catch (error) {
             return;
         }
-        if (!MESSAGE_PATTERN.test(text) || !/[A-Za-z]/.test(text)) return;
+        if (!MESSAGE_PATTERN.test(text) || !LETTER_PATTERN.test(text)) return;
+        var before = liveAll(request.view) ? chatTail() : null;
         if (!stillReady(request, "", deadline)) return;
-        if (request.channel === "teamcmd" || request.channel === "allcmd") {
+        if (request.channel === "teamcmd" || request.channel === "allcmd" ||
+            (request.channel === "all" && directAll(request.view, readyChat.expanded, before))) {
             lastSend = now;
-            sendCommand(request, text, now);
+            sendCommand(request, text, now, before);
             return;
         }
         var input = request.view.input;
+        var submitted = false;
         try {
             input.text = text;
             if (!stillReady(request, text, deadline)) return;
             lastSend = now;
             var legacy = valid(find(context, "ChatLinesPanel")) && !valid(find(context, "ChatMessages"));
-            dispatch(request, legacy ? "CitadelChatTextSubmitted" : "CitadelChatInputSubmitted", input);
+            submitted = dispatch(request, legacy ? "CitadelChatTextSubmitted" : "CitadelChatInputSubmitted", input);
         } finally {
-            if (valid(input) && input.text === text) input.text = "";
+            var unchanged = valid(input) && input.text === text;
+            if (liveAll(request.view)) {
+                if (!submitted || (!before && unchanged)) preferAllTransport("command");
+                else preferAllTransport("native", before);
+            }
+            if (unchanged) input.text = "";
         }
     }
 

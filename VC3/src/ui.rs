@@ -56,14 +56,14 @@ impl Voice {
                     channel: "TEAM".into(),
                 });
                 if mode == "--preview-long" {
-                    view.data.message = "Игра в фоне. Только перевод".into();
+                    view.data.message = "Игра в фоне. Без отправки".into();
+                    view.data.settings.translate_to_english = false;
                     view.data.settings.binds[2] = "Ctrl+Alt+Shift+NUMPAD9".into();
                     view.data.history.insert(
                         0,
                         Entry {
                             at: "12:09:10".into(),
-                            text: "I need help on the right, two of them are heading for our base!"
-                                .into(),
+                            text: "Нужна помощь справа, двое идут к нам на базу!".into(),
                             channel: "Локально".into(),
                         },
                     );
@@ -108,7 +108,7 @@ impl Voice {
         self.picker.open = false;
         self.editing = None;
         self.data = Snapshot::default();
-        self.error = "Контроллер перевода остановлен. Перезапустите приложение.".into();
+        self.error = "Распознавание остановлено. Перезапустите приложение.".into();
     }
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -182,7 +182,39 @@ impl Voice {
         cx.notify();
     }
 
-    fn header(&self, compact: bool) -> impl IntoElement {
+    fn translation_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let translate = self.data.settings.translate_to_english;
+        control(0, self.initialized)
+            .h(px(38.))
+            .px(px(12.))
+            .gap(px(10.))
+            .border_color(rgb(INK))
+            .child(
+                row()
+                    .w(px(36.))
+                    .h(px(20.))
+                    .px(px(3.))
+                    .rounded_full()
+                    .bg(rgb(if translate { MINT } else { MUTE }))
+                    .when(translate, |track| track.justify_end())
+                    .child(div().size(px(14.)).rounded_full().bg(rgb(INK))),
+            )
+            .child(label("Переводить на английский", 15., IVORY))
+            .when(!self.initialized, |button| button.opacity(0.6))
+            .when(self.initialized, |button| {
+                button.on_click(cx.listener(move |view, _, _, cx| {
+                    view.picker.open = false;
+                    if view.preview {
+                        view.data.settings.translate_to_english = !translate;
+                        cx.notify();
+                    } else {
+                        view.send(Command::Translate(!translate), cx);
+                    }
+                }))
+            })
+    }
+
+    fn header(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (status, color) = if self.preview {
             ("Предпросмотр", BRASS)
         } else if self.data.connected {
@@ -204,7 +236,7 @@ impl Voice {
                     .gap(px(18.))
                     .child(heading("Deadlock Voice", 29.))
                     .child(div().w(px(1.)).h(px(24.)).bg(rgb(RULE)))
-                    .child(label("Русский → English", 15., BRASS)),
+                    .child(self.translation_toggle(cx)),
             )
             .child(
                 row()
@@ -219,7 +251,8 @@ impl Voice {
         let (title, color) = match self.data.state {
             State::Loading => ("Подготовка", BRASS),
             State::Paused => ("На паузе", BRASS),
-            State::On => ("Перевод включён", MINT),
+            State::On if self.data.settings.translate_to_english => ("Чат на английском", MINT),
+            State::On => ("Чат на русском", MINT),
             State::Off => ("Свободная речь", BRASS),
         };
         let enabled = self.initialized;
@@ -417,7 +450,7 @@ impl Voice {
             .child(
                 row()
                     .justify_between()
-                    .child(heading("Переводы", 22.))
+                    .child(heading("Сообщения", 22.))
                     .when(!self.data.history.is_empty(), |line| {
                         line.child(
                             control(5, true)
@@ -444,7 +477,7 @@ impl Voice {
                                 .h(px(18.))
                                 .text_color(rgb(BRASS)),
                         )
-                        .child(label("Здесь появятся переводы ваших фраз", 15., MUTE)),
+                        .child(label("Здесь появятся ваши фразы", 15., MUTE)),
                 )
             })
             .when(!self.data.history.is_empty(), |section| {
@@ -551,7 +584,7 @@ impl Voice {
             .bg(rgb(PANEL))
             .border_l_1()
             .border_color(rgb(RULE))
-            .child(heading("Модель перевода", 22.))
+            .child(heading("Модель Whisper", 22.))
             .child(
                 column()
                     .gap(px(8.))
@@ -564,7 +597,7 @@ impl Voice {
                     if self.data.state == State::Off {
                         "Размер указан для файла модели"
                     } else {
-                        "Для смены модели выключите перевод"
+                        "Для смены модели выключите микрофон"
                     },
                     13.,
                     MUTE,
@@ -614,7 +647,7 @@ impl Render for Voice {
             )
         } else {
             (
-                "В матче — команда, в лобби — группа. Переводы уходят в чат только при активной игре.",
+                "В матче — команда, в лобби — группа. Сообщения уходят в чат только при активной игре.",
                 MUTE,
             )
         };
@@ -627,7 +660,7 @@ impl Render for Voice {
             .text_color(rgb(IVORY))
             .bg(rgb(INK))
             .capture_key_down(cx.listener(Self::key))
-            .child(self.header(compact))
+            .child(self.header(compact, cx))
             .child(
                 div()
                     .flex()

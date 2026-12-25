@@ -119,7 +119,7 @@ fn unavailable_chat_stays_local_until_the_game_confirms_the_recipient() {
         for reason in ["unknown", "unavailable"] {
             let report = format!("{phase}.{reason}.closed.ok");
             assert_eq!(bridge.request("1", &report, "blocked")[3], channel);
-            assert_eq!(bridge.status(true), "Чат недоступен. Только перевод");
+            assert_eq!(bridge.status(true), "Чат недоступен. Без отправки");
             assert!(bridge.stamp().is_none());
             assert!(!bridge.offer(bridge.stamp(), "Local", START, true));
         }
@@ -223,7 +223,7 @@ fn training_permissions_and_local_only_transitions() {
         let initial = bridge.request("5", &format!("{phase}.unknown.closed.ok"), "blocked");
         assert_eq!(initial[3], "team");
         assert!(!bridge.ready);
-        assert!(bridge.status(true).contains("Только перевод"));
+        assert!(bridge.status(true).contains("Без отправки"));
         for target in [
             "allies", "native", "teamcmd", "all", "allcmd", "party", "unknown",
         ] {
@@ -255,7 +255,7 @@ fn training_permissions_and_local_only_transitions() {
         "inPostGame",
     ] {
         bridge.request("0", &format!("{reason}.unknown.closed.ok"), "blocked");
-        assert!(bridge.status(true).contains("Только перевод"));
+        assert!(bridge.status(true).contains("Без отправки"));
         assert!(bridge.capture(version, true).is_none());
     }
     bridge.request("6", TRAINING, "blocked");
@@ -292,7 +292,7 @@ fn foreground_and_channel_authorization() {
     }
     bridge.request("1", GAME, "team");
     assert_eq!(bridge.status(true), "Слушаю");
-    assert_eq!(bridge.status(false), "Игра в фоне. Только перевод");
+    assert_eq!(bridge.status(false), "Игра в фоне. Без отправки");
     assert_eq!(bridge.channel(), "TEAM");
     assert!(!bridge.switch(1, false));
     assert!(!bridge.switch(3, false));
@@ -372,7 +372,7 @@ fn pulse_boundaries_and_clock_rollback_fail_closed() {
     bridge.test_time = Some(START + 801);
     assert!(!bridge.connected());
     assert!(bridge.channel().is_empty());
-    assert_eq!(bridge.status(true), "Только перевод. Жду игру");
+    assert_eq!(bridge.status(true), "Жду игру. Без отправки");
     bridge.test_time = Some(START + 850);
     assert!(bridge.switch(1, true));
     assert_eq!(bridge.request("1", "online.all.closed.ok", "all")[3], "all");
@@ -424,6 +424,33 @@ fn delivery_obeys_each_deadline_and_pulse_gap() {
 }
 
 #[test]
+fn russian_text_survives_delivery_and_duplicate_checks() {
+    let mut bridge = playing();
+    for (index, original, expected) in [
+        (0, "Дрём справа!", "Дрём справа!"),
+        (1, "Ещё двое — слева…", "Ещё двое - слева..."),
+        (2, "Ёж на миду", "Ёж на миду"),
+    ] {
+        let now = START + index * 1100;
+        bridge.test_time = Some(now);
+        bridge.request("1", GAME, "team");
+        assert!(bridge.offer(bridge.stamp(), original, now, true));
+        let offer = bridge.request("1", GAME, "team");
+        let reply = bridge.commit("1", GAME, "team", &offer[6]);
+        assert_eq!(reply[5], "send");
+        assert!(reply[8].is_ascii());
+        let decoded = percent_encoding::percent_decode_str(&reply[8]);
+        assert_eq!(decoded.decode_utf8().unwrap(), expected);
+        bridge.test_time = Some(now + 550);
+        bridge.request("1", GAME, "team");
+    }
+    bridge.test_time = Some(START + 3300);
+    bridge.request("1", GAME, "team");
+    assert!(!bridge.offer(bridge.stamp(), "ДРЁМ справа", bridge.now(), true));
+    assert!(bridge.offer(bridge.stamp(), &"я".repeat(80), bridge.now(), true));
+}
+
+#[test]
 fn text_allowlist_rate_limit_and_duplicate_window() {
     let mut bridge = playing();
     let stamp = bridge.stamp();
@@ -432,7 +459,11 @@ fn text_allowlist_rate_limit_and_duplicate_window() {
         "   ",
         "123.?!",
         "-hello",
-        "Привет",
+        "Привет;quit",
+        "Привет\"",
+        "Привет|send",
+        "Привет💬",
+        &"я".repeat(81),
         "say \"hi\"",
         "hi;quit",
         "<hi>",

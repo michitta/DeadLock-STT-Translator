@@ -24,6 +24,7 @@ const HISTORY_LIMIT: usize = 30;
 
 pub enum Command {
     Power(bool),
+    Translate(bool),
     Clear,
     Model(Model),
     Microphone(Option<Input>),
@@ -176,8 +177,9 @@ impl Controller {
                 self.view.history.clear();
                 return Ok(());
             }
+            Command::Translate(enabled) => next.translate_to_english = enabled,
             Command::Model(model) => {
-                ensure!(self.session.is_none(), "Сначала выключите перевод.");
+                ensure!(self.session.is_none(), "Сначала выключите микрофон.");
                 next.model = model;
             }
             Command::Microphone(input) => next.microphone = input,
@@ -196,11 +198,17 @@ impl Controller {
             drop(Hotkeys::register(&next.binds)?);
         }
         next.save(&self.directory)?;
-        if next.microphone != self.view.settings.microphone
-            && let Some(session) = self.session.as_mut()
+        let microphone_changed = next.microphone != self.view.settings.microphone;
+        if microphone_changed
+            || next.translate_to_english != self.view.settings.translate_to_english
         {
             self.bridge.lock().unwrap().reset_input();
-            session.reset_audio();
+            if let Some(session) = self.session.as_mut() {
+                if microphone_changed {
+                    session.microphone = None;
+                }
+                session.discard_phrase();
+            }
         }
         self.view.settings = next;
         Ok(())
@@ -221,7 +229,7 @@ impl Controller {
             self.bridge.lock().unwrap().arm(true);
         }
         session.handle_keys(&self.bridge, &self.view.settings.binds)?;
-        if let Some(Event::Translation {
+        if let Some(Event::Text {
             destination,
             ended,
             text,
@@ -334,14 +342,14 @@ impl Session {
         }
         while let Some(action) = self.hotkeys.as_ref().and_then(Hotkeys::read) {
             if game_in_foreground() && bridge.lock().unwrap().switch(action, true) {
-                self.reset_audio();
+                self.microphone = None;
+                self.discard_phrase();
             }
         }
         Ok(())
     }
 
-    fn reset_audio(&mut self) {
-        self.microphone = None;
+    fn discard_phrase(&mut self) {
         self.waiting = None;
         self.audio.wait_for_silence();
     }
@@ -377,7 +385,7 @@ impl Session {
         if self.worker.idle()
             && let Some(phrase) = self.waiting.take()
         {
-            self.worker.submit(phrase)?;
+            self.worker.submit(phrase, settings.translate_to_english)?;
         }
         Ok(())
     }
