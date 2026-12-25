@@ -164,3 +164,5 @@ cargo test --manifest-path VC3/Cargo.toml --release --locked local_translation_o
 ## Лицензия
 
 Код проекта распространяется на условиях [GPL-3.0-only](LICENSE). См. [NOTICE](NOTICE), [сторонние компоненты](THIRD-PARTY-NOTICES.md) и [историю изменений](CHANGELOG.md). Это неофициальная модификация. Лицензия проекта не распространяется на товарные знаки и игровые ресурсы Valve.
+
+Навайбкодил немного 😅
