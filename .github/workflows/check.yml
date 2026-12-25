@@ -1,0 +1,62 @@
+name: Windows checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Build and verify Windows release files
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test Panorama chat
+        run: node --test team.test.js
+      - name: Check packaging tools
+        run: python -B -X utf8 tools/package.py --help
+      - name: Check formatting
+        run: cargo fmt --manifest-path VC3/Cargo.toml --check
+      - name: Lint Rust targets
+        run: cargo clippy --manifest-path VC3/Cargo.toml --release --locked --all-targets -- -D warnings
+      - name: Run Rust tests
+        run: cargo test --manifest-path VC3/Cargo.toml --release --locked
+      - name: Build Windows binaries
+        if: ${{ !inputs.package }}
+        run: cargo build --manifest-path VC3/Cargo.toml --release --locked
+      - name: Build release and test packaged chat
+        if: inputs.package
+        run: |
+          .\build.ps1 -Package
+          $env:VOICE_VPK = (Resolve-Path .\VC3\bin\team.template).Path
+          node --test team.test.js
+      - name: Verify installer and update in a temporary directory
+        if: inputs.package
+        run: |
+          $env:VOICE_PACKAGE = (Resolve-Path .\dist\v*\DeadlockVoice-Setup.exe).Path
+          cargo test --manifest-path VC3/Cargo.toml --release --locked --bin DeadlockVoice-Setup installs_and_updates_real_bundle_in_sandbox -- --ignored
+      - name: Upload release files for review
+        if: inputs.package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DeadlockVoice-windows-x64
+          path: |
+            dist/v*/DeadlockVoice-Setup.exe
+            dist/v*/DeadlockVoice-source.zip
+            dist/v*/SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 5
+          if-no-files-found: error

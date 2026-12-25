@@ -1,0 +1,13 @@
+Deadlock Voice
+
+Panorama chat resources (version 0.7.7):
+Copyright (C) 2026 DeadlockTranslate contributors
+
+Changes by Deadlock Voice, 2026-12-25: replaced the chat script payload with
+team.js, changed channel selection and local message delivery, and repacked
+the required layout and styles. See third-party/panorama/ in the source archive
+for the original sources and notices.
+
+Project code: GPL-3.0-only. See LICENSE and THIRD-PARTY-NOTICES.md.
+Third-party components retain their own licenses. Deadlock and game resources
+belong to Valve and their respective owners. No Valve affiliation is implied.
