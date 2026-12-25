@@ -42,12 +42,22 @@ pub fn windows_path(path: PathBuf) -> PathBuf {
         normal[..1].make_ascii_uppercase();
         if let Ok(actual) = fs::canonicalize(&normal)
             && let Some(local) = actual.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
-            && local.eq_ignore_ascii_case(&normal)
         {
-            return PathBuf::from(local);
+            return restore_matching_suffix_case(&normal, local);
         }
     }
     PathBuf::from(normal)
+}
+
+fn restore_matching_suffix_case(selected: &str, resolved: &str) -> PathBuf {
+    let mut parts: Vec<_> = selected.split('\\').collect();
+    for (part, name) in parts.iter_mut().skip(1).rev().zip(resolved.rsplit('\\')) {
+        if !part.eq_ignore_ascii_case(name) {
+            break;
+        }
+        *part = name;
+    }
+    PathBuf::from(parts.join(r"\"))
 }
 
 pub fn app_path() -> Option<PathBuf> {
@@ -160,6 +170,30 @@ mod tests {
         assert!(text.as_bytes()[0].is_ascii_uppercase());
         assert_eq!(fs::canonicalize(&game)?, fs::canonicalize(&fixed)?);
         Ok(())
+    }
+
+    #[test]
+    fn restores_steam_spelling_below_a_short_profile_name() {
+        let path = restore_matching_suffix_case(
+            r"C:\Users\RUNNER~1\temp\program files\steam",
+            r"C:\Users\runneradmin\Temp\Program Files\Steam",
+        );
+        assert_eq!(
+            path.as_os_str(),
+            r"C:\Users\RUNNER~1\Temp\Program Files\Steam"
+        );
+    }
+
+    #[test]
+    fn keeps_selected_junction_instead_of_its_target() {
+        let path = restore_matching_suffix_case(
+            r"D:\Games\library\steamapps\common\deadlock",
+            r"E:\Steam\steamapps\common\Deadlock",
+        );
+        assert_eq!(
+            path.as_os_str(),
+            r"D:\Games\library\steamapps\common\Deadlock"
+        );
     }
 
     #[test]
